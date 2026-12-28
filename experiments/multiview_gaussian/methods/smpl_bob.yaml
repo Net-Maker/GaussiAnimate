@@ -57,6 +57,8 @@ methods:
           - ${GA_DNA_READER_ROOT:-~/research/data/DNA-Rendering/dna_rendering_sample_code}
           - --actorshq-smplx
           - ${GA_ACTORSHQ_SMPLX:-~/research/GA/Dynamic3DGaussians/actorshq_smplx}
+          - --actorshq-pose
+          - legacy_smpl
           - --frames
           - "{dataset.frames}"
           - --fps

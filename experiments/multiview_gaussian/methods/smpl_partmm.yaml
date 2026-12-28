@@ -8,6 +8,7 @@ methods:
     protocol:
       id: smpl_partmm_paper_spec_v1
       status: written_paper_protocol
+      actorshq_pose: smplx
       train_ratio: 0.8
       num_parts: 5
       patch_size: 7
@@ -72,6 +73,8 @@ methods:
           - ${GA_DNA_READER_ROOT:-~/research/data/DNA-Rendering/dna_rendering_sample_code}
           - --actorshq-smplx
           - ${GA_ACTORSHQ_SMPLX:-~/research/GA/Dynamic3DGaussians/actorshq_smplx}
+          - --actorshq-pose
+          - "{method.protocol.actorshq_pose}"
           - --frames
           - "{dataset.frames}"
           - --fps
@@ -83,9 +86,6 @@ methods:
         cwd: ${GAUSSIANIMATE_ROOT:-~/research/code/GaussiAnimate}
         env:
           PYTHONPATH: ${GAUSSIANIMATE_ROOT:-~/research/code/GaussiAnimate}:${PYTHONPATH:-}
-        # The historical variant imports the packaged runtime
-        # experiments.backends.partmm_research; no external implementation
-        # checkout is required.
         command:
           - ${GA_PARTMM_PYTHON:-~/anaconda3/envs/hood/bin/python}
           - -m
@@ -179,6 +179,7 @@ methods:
     protocol:
       id: smpl_partmm_historical_v1
       status: recovered_implementation_diagnostic
+      actorshq_pose: legacy_smpl
       train_ratio: 0.8
       source_groups: 6
       alignment_mode: edge_wise

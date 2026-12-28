@@ -1,5 +1,3 @@
-"""Skeleton partitioning and outer-bone assignment for PartMM."""
-
 from typing import List, Optional, Sequence, Set, Tuple
 
 import numpy as np
@@ -36,13 +34,6 @@ def partition_skeleton(
     names: Optional[Sequence[str]] = None,
     mode: str = "balanced_tree",
 ) -> Tuple[np.ndarray, List[Set[int]]]:
-    """Split a rooted tree into connected components.
-
-    ``humanoid_five`` is the five-part protocol used by the human experiments:
-    torso/head, left arm, right arm, left leg, and right leg. Other categories
-    retain the topology-only balanced partition.
-    """
-
     parents = np.asarray(parents, dtype=np.int64)
     roots = np.flatnonzero(parents == -1)
     if len(roots) != 1:
@@ -159,8 +150,6 @@ def reference_bone_positions(
     bundle: PartMMInput,
     frame: int = 0,
 ) -> np.ndarray:
-    """Return outer-bone influence centers in one observed world frame."""
-
     centroids = _bone_influence_centroids(bundle)
     if bundle.bone_transforms is None:
         return centroids
@@ -206,7 +195,6 @@ def overlapping_part_masks(
     components: List[Set[int]],
     rings: int,
 ) -> np.ndarray:
-    """Expand connected parts by hierarchy rings for stable boundary matching."""
     adjacency = [set() for _ in parents]
     for child, parent in enumerate(parents):
         if parent >= 0:
@@ -233,7 +221,6 @@ def map_bones_to_parts(
     joint_positions: Optional[np.ndarray] = None,
     bone_positions: Optional[np.ndarray] = None,
 ) -> np.ndarray:
-    """Assign each outer bone by its weighted influence centroid."""
     assignment = np.asarray(part_assignment, dtype=np.int64)
     if assignment.shape != (bundle.skeleton.num_joints,):
         raise ValueError(
@@ -257,8 +244,6 @@ def map_bones_to_edge_parents(
     joint_positions: Optional[np.ndarray] = None,
     bone_positions: Optional[np.ndarray] = None,
 ) -> np.ndarray:
-    """Bind each outer bone to the parent joint of its closest skeleton edge."""
-
     parents = bundle.skeleton.parents
     children = np.flatnonzero(parents >= 0)
     root = int(bundle.skeleton.roots[0])
@@ -301,8 +286,6 @@ def map_bones_to_part_edges(
     bone_positions: Optional[np.ndarray] = None,
     overlap_ratio: float = 1.5,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Map bones to overlapping parts and a closest edge inside each part."""
-
     if overlap_ratio < 1.0:
         raise ValueError("bone overlap ratio must be at least one")
     joints, bones = _reference_positions(
@@ -383,7 +366,41 @@ def map_bones_to_part_edges(
     return masks, edge_parents
 
 
+def bind_bone_trajectories(
+    bundle: PartMMInput,
+    components: Sequence[Set[int]],
+    source_transforms: np.ndarray,
+    overlap_ratio: float = 1.5,
+) -> Tuple[np.ndarray, np.ndarray]:
+    centers = _bone_influence_centroids(bundle)
+    transforms = bundle.bone_transforms
+    world = np.einsum("tbij,bj->tbi", transforms[..., :3, :3], centers)
+    world += transforms[..., :3, 3]
+    parents = bundle.parents
+    distances = np.full((len(components), bundle.num_bones), np.inf)
+    controllers = np.empty(distances.shape, dtype=np.int64)
+    for part, component in enumerate(components):
+        children = [j for j in sorted(component) if parents[j] >= 0]
+        for child in children or sorted(component):
+            parent = int(parents[child]) if children else child
+            origin = source_transforms[:, parent, :3, 3]
+            edge = source_transforms[:, child, :3, 3] - origin
+            relative = world - origin[:, None]
+            denom = np.sum(edge * edge)
+            fraction = np.einsum("tbi,ti->b", relative, edge) / max(denom, 1e-12)
+            residual = relative - edge[:, None] * np.clip(fraction, 0, 1)[None, :, None]
+            error = np.sqrt(np.mean(np.sum(residual ** 2, axis=-1), axis=0))
+            better = error < distances[part]
+            controllers[part, better] = parent
+            distances[part, better] = error[better]
+    best = distances.argmin(axis=0)
+    columns = np.arange(bundle.num_bones)
+    close = distances <= distances[best, columns][None] * overlap_ratio + 1e-12
+    return close & (controllers == controllers[best, columns][None]), controllers
+
+
 __all__ = [
+    "bind_bone_trajectories",
     "HUMANOID_FIVE_PARTS",
     "map_bones_to_edge_parents",
     "map_bones_to_part_edges",

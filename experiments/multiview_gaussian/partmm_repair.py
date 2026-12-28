@@ -1,5 +1,3 @@
-"""Compare alignment repair and training-calibrated Robust LBS fallback."""
-
 import argparse
 from dataclasses import asdict, replace
 import json
@@ -12,6 +10,7 @@ from partmm import PartMMConfig, PartMMInput, PartMMQuery, PartMotionMatcher
 from partmm.fallback import PartMMFallback
 from partmm.matching import frame_match_distances
 from partmm.partition import partition_skeleton
+from .human_partmm import motion_config
 
 
 def metrics(prediction, target):
@@ -34,6 +33,8 @@ def run_case(settings, case):
         transforms = cache["world_transformations"]
     with np.load(run / "motion/smpl_motion.npz", allow_pickle=False) as archive:
         motion = {key: archive[key] for key in archive.files}
+    schema = str(motion.get("pose_schema", ""))
+    config = motion_config(config, schema, dataset)
     train = len(transforms)
     frames = len(motion["local_rotations"])
     if train != int(frames * settings["train_ratio"]):
@@ -49,6 +50,8 @@ def run_case(settings, case):
     baseline_path = case_run / "smpl_lbs/lbs/warped_sequence.npy"
     baseline = np.load(baseline_path, mmap_mode="r", allow_pickle=False)
     baseline_metadata = json.loads((baseline_path.parent / "metadata.json").read_text())
+    if schema != baseline_metadata.get("pose_schema", ""):
+        raise ValueError("Rebuild PartMM motion and Robust LBS with the same pose schema")
     if baseline_metadata["protocol"]["fit_frames"] != [0]:
         raise ValueError("baseline must use robust weights fitted on frame zero only")
     if baseline.shape != observed.shape:
@@ -89,12 +92,11 @@ def run_case(settings, case):
     candidate = matcher.animate(query)
     distances = frame_match_distances(bundle.source_local_rotations, query.local_rotations, matcher.part_masks, config.patch_size)
     guarded, diagnostics = guard.apply(candidate.points, baseline[train:], distances)
-    # Test geometry is used only for reporting, after the policy has been frozen.
     target = observed[train:]
     old_path = run / "partmm" / name / "test_warped_sequence.npy"
     old = np.load(old_path, mmap_mode="r", allow_pickle=False)
     result = {
-        "case": name, "dataset": dataset, "partmm": asdict(config),
+        "case": name, "dataset": dataset, "partmm": asdict(config), "pose_schema": schema,
         "training_frames": train, "validation_frame_range": [validation_start, train],
         "test_frame_range": [train, frames], "seed": settings["seed"],
         "test_frame_ids": list(range(train, frames)),
@@ -125,7 +127,9 @@ def run_case(settings, case):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description='Compare alignment repair and training-calibrated Robust LBS fallback.',
+    )
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--case", action="append")
     args = parser.parse_args()

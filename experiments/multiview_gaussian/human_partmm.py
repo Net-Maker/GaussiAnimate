@@ -1,7 +1,8 @@
-"""Run leak-free human PartMM from training-only SSDR and SMPL motion."""
-
 import argparse
+from dataclasses import replace
 import json
+import hashlib
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -13,8 +14,20 @@ from experiments.methods import (
     save_prediction_diagnostic,
     write_prediction_artifacts,
 )
-from partmm import PartMMConfig, animate
+from partmm import PartMMConfig, PartMotionMatcher, animate
 from skelebone import PoseSequence, SkeleboneBundle, Skeleton
+
+from .human_pose import ACTORSHQ_SMPLX
+
+
+def motion_config(config, schema, dataset=None):
+    if dataset == "actorshq" and not schema:
+        warnings.warn("Legacy ActorsHQ motion uses raw Th and SMPL joints. Re-export with human_pose.")
+    if config.binding_mode != "auto":
+        return config
+    corrected = schema == ACTORSHQ_SMPLX and config.alignment_mode == "edge_wise"
+    binding = "trajectory" if corrected else "reference"
+    return replace(config, binding_mode=binding)
 
 
 def run_human_partmm(
@@ -25,6 +38,7 @@ def run_human_partmm(
     *,
     train_ratio: float = 0.8,
     config: PartMMConfig = PartMMConfig(),
+    split_support: bool = False,
 ) -> dict:
     with np.load(params_path, allow_pickle=False) as params:
         ground_truth = np.asarray(params["means3D"], dtype=np.float32)
@@ -40,11 +54,11 @@ def run_human_partmm(
     weights = cache.weights
     transforms = cache.world_transformations
     fitted = cache.training_frames
-    if fitted != training_frames or len(transforms) != training_frames:
-        raise ValueError(
-            "SSDR cache is not training-only: expected "
-            f"{training_frames} fitted frames, found {fitted}/{len(transforms)}"
-        )
+    from .track_window import source_alignment
+
+    start, world_fixed = source_alignment(
+        cache_path, motion_path, training_frames, fitted, weights.shape[1]
+    )
     if rest.shape != (points, 3):
         raise ValueError("SSDR cache and D3DGS params use different point sets")
     with np.load(motion_path, allow_pickle=False) as motion:
@@ -56,12 +70,19 @@ def run_human_partmm(
         fps = float(motion["fps"]) if "fps" in motion else 30.0
         case = str(motion["case"]) if "case" in motion else None
         dataset = str(motion["dataset"]) if "dataset" in motion else None
+        schema = str(motion["pose_schema"]) if "pose_schema" in motion else ""
+        registered = any(key.startswith("pivot_") for key in motion.files)
+        if registered:
+            from .register_dna import registration
+
+            registration(motion, training_frames, ground_truth[:training_frames])
+    config = motion_config(config, schema, dataset)
     if len(local_rotations) != frames or len(root_translation) != frames:
         raise ValueError("SMPL motion and D3DGS params must have the same frame count")
     skeleton = Skeleton(rest_joints, parents, names)
     source_motion = PoseSequence(
-        local_rotations[:training_frames],
-        root_translation[:training_frames],
+        local_rotations[start:training_frames],
+        root_translation[start:training_frames],
         fps,
     )
     novel_motion = PoseSequence(
@@ -76,7 +97,18 @@ def run_human_partmm(
         motion=source_motion,
         bone_transforms=transforms,
     )
-    result = animate(bundle, novel_motion, config)
+    if start:
+        matcher = PartMotionMatcher(bundle, config)
+        if split_support:
+            from .leg_support import split_leg_support
+            from .track_window import PATCH
+
+            observed = ground_truth[training_frames - PATCH:training_frames]
+            matcher, mapping, overrides = split_leg_support(matcher, observed, world_fixed)
+            world_fixed = world_fixed[mapping]
+        result = matcher.animate(novel_motion, world_fixed=world_fixed)
+    else:
+        result = animate(bundle, novel_motion, config)
     target = ground_truth[training_frames:]
     metrics = point_error_metrics(result.points, target)
     output_dir = Path(output_dir)
@@ -98,11 +130,14 @@ def run_human_partmm(
         "schema_version": 1,
         "case": case,
         "dataset": dataset,
+        "pose_schema": schema,
         **protocol.metadata(),
         "warped_sequence_training_payload": (
             "ground_truth_context_not_partmm_predictions"
         ),
         "ssdr_fitted_frames": fitted,
+        "ssdr_source_frame_range": [start, training_frames],
+        "world_fixed_bones": np.flatnonzero(world_fixed).tolist() if start else [],
         "partmm": {
             "num_parts": config.num_parts,
             "patch_size": config.patch_size,
@@ -116,12 +151,30 @@ def run_human_partmm(
             "bone_overlap_ratio": config.bone_overlap_ratio,
             "alignment_frames": config.alignment_frames,
             "blend_space": config.blend_space,
+            "binding_mode": config.binding_mode,
             "blend_temperature": config.blend_temperature,
         },
         "fallback": {"enabled": False, "mode": "raw_retrieval"},
         "metrics": metrics,
         "artifacts": artifacts,
     }
+    if registered:
+        metadata["motion_sha256"] = hashlib.sha256(Path(motion_path).read_bytes()).hexdigest()
+        metadata["pivot_training_frames"] = training_frames
+    if split_support and start:
+        artifacts["leg_support"] = "leg_support.npz"
+        np.savez_compressed(
+            output_dir / artifacts["leg_support"],
+            weights=matcher.bundle.weights,
+            fitted_bone=mapping,
+            override=overrides,
+            parents=matcher.bone_to_edge_parent,
+        )
+        metadata["leg_support"] = {
+            "fitted_bones": weights.shape[1],
+            "control_columns": len(mapping),
+            "source_frame_range": [training_frames - PATCH, training_frames],
+        }
     (output_dir / "metadata.json").write_text(
         json.dumps(metadata, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
@@ -151,7 +204,10 @@ def main() -> None:
         choices=("balanced_tree", "humanoid_five"),
         default="humanoid_five",
     )
+    parser.add_argument("--binding-mode", choices=("auto", "reference", "trajectory"), default="auto")
     parser.add_argument("--bone-overlap-ratio", type=float, default=1.5)
+    parser.add_argument("--split-leg-support", action="store_true",
+                        help="Split opposite leg controls on rebased ActorsHQ caches")
     args = parser.parse_args()
     metadata = run_human_partmm(
         args.params,
@@ -159,6 +215,7 @@ def main() -> None:
         args.motion,
         args.output_dir,
         train_ratio=args.train_ratio,
+        split_support=args.split_leg_support,
         config=PartMMConfig(
             num_parts=args.num_parts,
             patch_size=args.patch_size,
@@ -168,6 +225,7 @@ def main() -> None:
             alignment_mode=args.alignment_mode,
             partition_mode=args.partition_mode,
             bone_overlap_ratio=args.bone_overlap_ratio,
+            binding_mode=args.binding_mode,
         ),
     )
     print(json.dumps(metadata, indent=2, sort_keys=True))

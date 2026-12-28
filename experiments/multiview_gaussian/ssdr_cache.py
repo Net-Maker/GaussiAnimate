@@ -1,5 +1,3 @@
-"""Fit SSDR on a deterministic subset and project weights to all Gaussians."""
-
 import argparse
 import json
 import os
@@ -61,7 +59,6 @@ def _numpy_nearest_neighbors(
     neighbors: int,
     chunk_size: int = 1024,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Memory-bounded fallback used when a compatible SciPy is unavailable."""
     all_distances = []
     all_indices = []
     for start in range(0, len(queries), chunk_size):
@@ -132,6 +129,11 @@ def infer_parents(bone_positions: np.ndarray) -> np.ndarray:
     return parents
 
 
+def reconstruction_rmse_mm(reconstruction, observed):
+    squared = np.sum(np.square(reconstruction - observed), axis=-1, dtype=np.float64)
+    return float(1000.0 * np.sqrt(squared.mean()))
+
+
 def fit_cache(
     params_path: Path,
     output_dir: Path,
@@ -142,6 +144,7 @@ def fit_cache(
     train_ratio: float = 1.0,
     training_frames: Optional[int] = None,
     output_path: Optional[Path] = None,
+    track_motion: Optional[Path] = None,
 ) -> Tuple[Path, dict]:
     with np.load(params_path, allow_pickle=False) as params:
         means = np.asarray(params["means3D"], dtype=np.float32)
@@ -152,12 +155,36 @@ def fit_cache(
         training_frames = int(frames * train_ratio)
     if training_frames < 1 or training_frames > frames:
         raise ValueError("training_frames must be between 1 and the sequence length")
-    fitted_means = means[:training_frames]
+    prefix_end = training_frames
+    start = 0
+    track_fields = {}
+    track_info = {}
+    if track_motion is not None:
+        from .track_window import TRACK_POLICY, detect_window, training_joints
+
+        rest_joints, joints, source_ids = training_joints(track_motion, case_id, prefix_end)
+        window = detect_window(means[:prefix_end], joints, rest_joints, num_bones)
+        start = window.start
+        track_fields = dict(
+            track_policy=np.asarray(TRACK_POLICY),
+            track_case=np.asarray(case_id),
+            source_start=np.int64(start),
+            prefix_end=np.int64(prefix_end),
+            source_frame_ids=source_ids[start:],
+        )
+        track_info = dict(
+            track_policy=TRACK_POLICY,
+            source_start=start,
+            prefix_end=prefix_end,
+            detached_point_count=window.detached_points,
+            skeleton_diameter=window.diameter,
+        )
+    fitted_means = means[start:prefix_end]
+    training_frames = len(fitted_means)
     frame_means = fitted_means.mean(axis=1)
     point_indices = select_points(num_points, ssdr_points, seed)
     subset = fitted_means[:, point_indices] - frame_means[:, None]
-    # The paper defines the canonical Gaussian shape empirically as frame 0.
-    rest_frame = 0
+    rest_frame = training_frames - 1 if start else 0
     result = decompose_ssdr(
         DynamicPointSequence(subset),
         SSDRConfig(
@@ -187,12 +214,19 @@ def fit_cache(
         result.transformations.astype(np.float32),
         frame_means,
     )
-    error = np.linalg.norm(reconstruction - fitted_means, axis=2)
-    rmse_mm = float(error.mean() * 1000.0)
+    rmse_mm = reconstruction_rmse_mm(reconstruction, fitted_means)
     bone_positions = result.bone_positions + frame_means[:, None]
     world_transformations = result.transformations.astype(np.float32).copy()
     world_transformations[:, :, :3, 3] += frame_means[:, None]
     parents = infer_parents(bone_positions)
+    if start:
+        from .track_window import detached_bones, influence_centers
+
+        centers = influence_centers(full_rest, full_weights, world_transformations)
+        held = detached_bones(centers, joints[start:], window.diameter)
+        track_fields["world_fixed"] = held
+        track_info["world_fixed_bones"] = np.flatnonzero(held).tolist()
+        track_info["canonical_frame"] = start + rest_frame
     prefix = case_id[4:] if case_id.startswith("dna_") else case_id
     output_dir.mkdir(parents=True, exist_ok=True)
     output = (
@@ -236,7 +270,8 @@ def fit_cache(
             n_ssdr=np.int64(len(point_indices)),
             total_frames=np.int64(frames),
             training_frames=np.int64(training_frames),
-            train_ratio=np.float64(training_frames / frames),
+            train_ratio=np.float64(prefix_end / frames),
+            **track_fields,
         )
     os.replace(temporary, output)
     metadata = {
@@ -244,7 +279,8 @@ def fit_cache(
         "case": case_id,
         "frames": frames,
         "training_frames": training_frames,
-        "train_ratio": training_frames / frames,
+        "train_ratio": prefix_end / frames,
+        **track_info,
         "split": "contiguous_prefix",
         "points": num_points,
         "ssdr_points": len(point_indices),
@@ -277,6 +313,8 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--train-ratio", type=float, default=1.0)
     parser.add_argument("--training-frames", type=int)
+    parser.add_argument("--track-motion", type=Path,
+                        help="Opt into persistent detachment detection using corrected ActorsHQ motion")
     parser.add_argument(
         "--output",
         type=Path,
@@ -293,6 +331,7 @@ def main() -> None:
         args.train_ratio,
         args.training_frames,
         args.output,
+        track_motion=args.track_motion,
     )
     print(output)
     print(json.dumps(metadata, indent=2, sort_keys=True))

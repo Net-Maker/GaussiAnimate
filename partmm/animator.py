@@ -1,5 +1,3 @@
-"""Partwise motion matching from inner skeleton motion to outer SSDR bones."""
-
 from dataclasses import dataclass, replace
 from typing import Dict, Tuple
 
@@ -14,6 +12,7 @@ from .matching import (
 from .partition import (
     _children,
     _bone_influence_centroids,
+    bind_bone_trajectories,
     map_bones_to_edge_parents,
     map_bones_to_part_edges,
     map_bones_to_parts,
@@ -35,8 +34,6 @@ from .types import PartMMInput, PartMMOutput, PartMMQuery
 
 @dataclass(frozen=True)
 class PartMMConfig:
-    """Partwise retrieval settings and explicit geometric conventions."""
-
     num_parts: int = 5
     patch_size: int = 7
     num_neighbors: int = 7
@@ -50,6 +47,7 @@ class PartMMConfig:
     bone_overlap_ratio: float = 1.5
     alignment_frames: str = "per_frame"
     blend_space: str = "bone_center"
+    binding_mode: str = "auto"
 
     def __post_init__(self) -> None:
         counts = (
@@ -81,6 +79,8 @@ class PartMMConfig:
             raise ValueError("bone_overlap_ratio must be at least one")
         if self.alignment_frames not in {"per_frame", "patch_center"}:
             raise ValueError("alignment_frames must be per_frame or patch_center")
+        if self.binding_mode not in {"auto", "reference", "trajectory"}:
+            raise ValueError("binding_mode must be auto, reference or trajectory")
         if self.blend_space not in {"bone_center", "origin"}:
             raise ValueError("blend_space must be bone_center or origin")
 
@@ -89,12 +89,12 @@ AnimationResult = PartMMOutput
 
 
 class PartMotionMatcher:
-    """KVQ database for partwise skeleton-to-SSDR motion retrieval."""
-
     def __init__(
         self,
         bundle: PartMMInput,
         config: PartMMConfig = PartMMConfig(),
+        *,
+        _binding=None,
     ):
         self.bundle = PartMMInput.from_bundle(bundle)
         self.config = config
@@ -117,17 +117,21 @@ class PartMotionMatcher:
             components,
             config.overlap_rings,
         )
-        reference_bones = reference_bone_positions(self.bundle, frame=0)
-        (
-            self.part_bone_masks,
-            self.part_edge_parents,
-        ) = map_bones_to_part_edges(
-            self.bundle,
-            components,
-            joint_positions=self.source_joint_positions[0],
-            bone_positions=reference_bones,
-            overlap_ratio=config.bone_overlap_ratio,
-        )
+        if _binding is not None:
+            self.part_bone_masks, self.part_edge_parents = _binding
+        elif config.binding_mode == "trajectory":
+            self.part_bone_masks, self.part_edge_parents = bind_bone_trajectories(
+                self.bundle, components, self.source_global_transforms,
+                config.bone_overlap_ratio,
+            )
+        else:
+            self.part_bone_masks, self.part_edge_parents = map_bones_to_part_edges(
+                self.bundle,
+                components,
+                joint_positions=self.source_joint_positions[0],
+                bone_positions=reference_bone_positions(self.bundle, frame=0),
+                overlap_ratio=config.bone_overlap_ratio,
+            )
         self.bone_to_part = self.part_bone_masks.argmax(axis=0)
         self.bone_to_edge_parent = self.part_edge_parents[
             self.bone_to_part,
@@ -181,7 +185,10 @@ class PartMotionMatcher:
                     len(query_indices),
                 ),
             )
-            level_matcher = PartMotionMatcher(level_bundle, level_config)
+            level_matcher = PartMotionMatcher(
+                level_bundle, level_config,
+                _binding=(self.part_bone_masks, self.part_edge_parents),
+            )
             level_transform, indices = level_matcher._match_single(
                 query_motion
             )
@@ -370,9 +377,14 @@ class PartMotionMatcher:
             output[..., :3, 3][valid] -= rotated_centers[valid]
         return output, matched_indices
 
-    def animate(self, novel_pose: PartMMQuery) -> AnimationResult:
+    def animate(self, novel_pose: PartMMQuery, *, world_fixed=None) -> AnimationResult:
         novel_pose = PartMMQuery.from_pose(novel_pose)
         transforms, indices = self.match(novel_pose)
+        if world_fixed is not None:
+            mask = np.asarray(world_fixed)
+            if mask.dtype != np.bool_ or mask.shape != (self.bundle.num_bones,):
+                raise ValueError("Expected a boolean world_fixed mask per outer bone")
+            transforms[:, mask] = self.bundle.bone_transforms[-1, mask]
         homogeneous = np.concatenate([
             self.bundle.source_points,
             np.ones((len(self.bundle.source_points), 1), dtype=np.float64),

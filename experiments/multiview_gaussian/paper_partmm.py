@@ -1,5 +1,3 @@
-"""Adapter for the exact PartMM research implementation used by the paper."""
-
 import argparse
 import hashlib
 import json
@@ -83,8 +81,6 @@ def run_paper_partmm(
         result_to_lbs_transforms,
         set_smpl_model_dir,
     )
-    # The vendored PartMM runtime loads its licensed SMPL model data from the
-    # directory configured here; no ambient environment variable is involved.
     set_smpl_model_dir(smpl_model_dir)
 
     with np.load(params_path, allow_pickle=False) as params:
@@ -248,8 +244,6 @@ def _select_experiment_method(
     method_id: str,
     variant: str,
 ) -> Dict[str, Any]:
-    """Pick the unique experiment method matching the CLI selection."""
-
     matches = [
         method
         for method in config.get("methods", [])
@@ -278,8 +272,6 @@ def _load_experiment_method(
     method_id: str,
     variant: str,
 ) -> Dict[str, Any]:
-    # Imported lazily: the engine imports multiview_gaussian stages, so a
-    # module-level import would create a cycle.
     from experiments.engine import load_paper_config
 
     config = load_paper_config(config_path)
@@ -287,12 +279,6 @@ def _load_experiment_method(
 
 
 def _paper_spec_config_from_protocol(protocol: Dict[str, Any]) -> PartMMConfig:
-    """Override paper-spec defaults with PartMM protocol fields.
-
-    Protocol keys outside PartMMConfig (train_ratio, ids, status) are
-    ignored; omitted fields keep the published paper defaults.
-    """
-
     overrides = {
         field.name: protocol[field.name]
         for field in fields(PartMMConfig)
@@ -302,7 +288,9 @@ def _paper_spec_config_from_protocol(protocol: Dict[str, Any]) -> PartMMConfig:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description='Adapter for the exact PartMM research implementation used by the paper.',
+    )
     parser.add_argument(
         "--variant",
         choices=("paper_spec", "historical"),
@@ -317,7 +305,11 @@ def main() -> None:
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--experiment-config", type=Path)
     parser.add_argument("--method-id")
+    parser.add_argument("--split-leg-support", action="store_true",
+                        help="Split opposite leg controls on rebased ActorsHQ caches")
     args = parser.parse_args()
+    if args.split_leg_support and args.variant != "paper_spec":
+        parser.error("--split-leg-support requires --variant paper_spec")
     if args.variant == "historical" and args.smpl_model_dir is None:
         parser.error(
             "--smpl-model-dir is required for the historical variant"
@@ -347,8 +339,6 @@ def main() -> None:
                     )
                 train_ratio = float(protocol["train_ratio"])
                 partmm_config = _paper_spec_config_from_protocol(protocol)
-            # The historical variant keeps its own matcher and algorithm;
-            # the experiment config only validated the method identity.
         except ValueError as error:
             parser.error(str(error))
     if args.variant == "paper_spec":
@@ -359,6 +349,7 @@ def main() -> None:
             args.output_dir,
             train_ratio=train_ratio,
             config=partmm_config,
+            **({"split_support": True} if args.split_leg_support else {}),
         )
         result["algorithm"] = "paper_spec_partmm"
         metadata_path = args.output_dir / "metadata.json"

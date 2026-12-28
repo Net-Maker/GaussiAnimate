@@ -1,5 +1,3 @@
-"""Drive every human Gaussian with the paper's robust SMPL+LBS baseline."""
-
 import argparse
 import json
 from pathlib import Path
@@ -25,10 +23,10 @@ from skelebone.extraction.mesh import (
     write_off,
 )
 
+from .human_pose import ACTORSHQ_SMPLX, actorshq_body_joints, actorshq_model_path
+
 
 def _reconstruct_transfer_surface(points, config, seed=42):
-    """Build the largest Poisson surface; robust transfer permits open boundaries."""
-
     import open3d as o3d
 
     o3d.utility.random.seed(int(seed))
@@ -87,8 +85,6 @@ def _reconstruct_transfer_surface(points, config, seed=42):
 
 
 def _project_mesh_weights(points, vertices, faces, weights):
-    """Interpolate target-mesh weights at arbitrary Gaussian centers."""
-
     import igl
 
     squared_distance, face_ids, closest = igl.point_mesh_squared_distance(
@@ -119,6 +115,57 @@ def _project_mesh_weights(points, vertices, faces, weights):
     return projected.astype(np.float32), squared_distance.astype(np.float32)
 
 
+def compact_body_weights(weights):
+    weights = np.asarray(weights)
+    if weights.ndim != 2 or weights.shape[1] != 55:
+        raise ValueError("Expected SMPL-X weights with 55 joint channels")
+    result = np.zeros((len(weights), 24), dtype=weights.dtype)
+    result[:, :22] = weights[:, :22]
+    result[:, 15] += weights[:, 22:25].sum(axis=1)
+    result[:, 22] = weights[:, 25:40].sum(axis=1)
+    result[:, 23] = weights[:, 40:55].sum(axis=1)
+    return result
+
+
+def _actorshq_surface_and_transforms(model_path, poses, betas, joints, parents):
+    import torch
+    from smplx import SMPLX
+    from partmm.kinematics import forward_kinematics
+    from partmm.types import PartMMSkeleton, PartMMQuery
+    from .human_pose import axis_angle_to_quaternion
+
+    path = actorshq_model_path(model_path)
+    expected, expected_parents = actorshq_body_joints(path, betas)
+    if not np.allclose(joints, expected, atol=1e-6) or not np.array_equal(parents, expected_parents):
+        raise ValueError("SMPL-X transfer model and motion skeleton disagree")
+    model = SMPLX(str(path), gender="neutral", ext="npz", use_pca=False,
+                  flat_hand_mean=True, batch_size=1)
+    with torch.no_grad():
+        body = model(
+            global_orient=torch.from_numpy(poses[:1, 0]),
+            body_pose=torch.from_numpy(poses[:1, 1:22].reshape(1, 63)),
+            betas=torch.from_numpy(betas[None]),
+        )
+    skeleton = PartMMSkeleton(joints, parents)
+    motion = PartMMQuery(axis_angle_to_quaternion(poses), np.zeros((len(poses), 3)))
+    transforms, _ = forward_kinematics(skeleton, motion)
+    transforms[..., :3, 3] -= np.einsum("tbij,bj->tbi", transforms[..., :3, :3], joints)
+    return (body.vertices.detach().cpu().numpy(), transforms.astype(np.float32),
+            model.faces.astype(np.int32), compact_body_weights(model.lbs_weights.cpu().numpy()))
+
+
+def _registered_surface_and_transforms(motion):
+    from .surface_proxy import surface
+
+    verts, faces, weights, fk, _ = surface(motion, len(motion["local_rotations"]))
+    transforms = fk.copy()
+    transforms[:, :, :3, 3] -= motion["root_translation"][:, None, :]
+    transforms[:, :, :3, 3] -= np.einsum(
+        "tjab,jb->tja", transforms[:, :, :3, :3], motion["rest_joints"]
+    )
+    return verts[:1], transforms, faces, np.pad(weights, ((0, 0), (0, 2)))
+
+
 def run_human_lbs(
     params,
     motion,
@@ -129,9 +176,8 @@ def run_human_lbs(
     poisson_depth=9,
     target_triangles=20000,
     seed=42,
+    actorshq_smplx_model=None,
 ):
-    """Fit robust weights on frame zero and drive the held-out pose interval."""
-
     import torch
     from smplx import SMPL
 
@@ -162,6 +208,15 @@ def run_human_lbs(
             )
         betas = np.asarray(archive["betas"], dtype=np.float32)
         body_scale = float(archive["body_scale"])
+        schema = str(archive["pose_schema"]) if "pose_schema" in archive else ""
+        native = None
+        if any(key.startswith("pivot_") for key in archive.files):
+            from .register_dna import registration
+
+            native = dict(archive)
+            registration(native, protocol.training_frames, means[:protocol.training_frames])
+        if schema == ACTORSHQ_SMPLX:
+            joints, parents = archive["rest_joints"], archive["parents"]
     if len(poses) != frames or len(translations) != frames:
         raise ValueError("motion and Gaussian sequence frame counts differ")
     training_frames = protocol.training_frames
@@ -177,21 +232,23 @@ def run_human_lbs(
     )
     write_off(output_dir / "frame0_surface.off", target_mesh)
 
-    model = SMPL(
-        str(smpl_model_path),
-        gender="neutral",
-        batch_size=frames,
-    )
-    body_vertices, transforms, body_faces, body_weights = (
-        _compute_body_vertices_and_transforms(
-            model,
-            poses.reshape(frames, -1),
-            betas,
+    if native is not None:
+        body_vertices, transforms, body_faces, body_weights = (
+            _registered_surface_and_transforms(native)
         )
-    )
-    body_vertices *= body_scale
-    transforms[:, :, :3, 3] *= body_scale
-    body_vertices += translations[:, None, :]
+    elif schema == ACTORSHQ_SMPLX:
+        body_vertices, transforms, body_faces, body_weights = _actorshq_surface_and_transforms(
+            actorshq_smplx_model, poses, betas, joints, parents
+        )
+    else:
+        model = SMPL(str(smpl_model_path), gender="neutral", batch_size=frames)
+        body_vertices, transforms, body_faces, body_weights = _compute_body_vertices_and_transforms(
+            model, poses.reshape(frames, -1), betas
+        )
+    if native is None:
+        body_vertices *= body_scale
+        transforms[:, :, :3, 3] *= body_scale
+        body_vertices[0] += translations[0]
 
     surface_weights, matched, smoothed, transfer_diagnostics = transfer_skin_weights(
         body_vertices[0],
@@ -267,11 +324,15 @@ def run_human_lbs(
         "case": str(np.load(motion, allow_pickle=False)["case"]),
         **protocol.metadata(),
         "method": "smpl_robust_lbs",
+        "pose_schema": schema,
         "protocol": {
             "split": "contiguous_prefix_80_20",
             "fit_frames": [0],
             "driven_points": "all_gaussians",
-            "source_weights": "SMPL_NEUTRAL_lbs_weights",
+            "source_weights": (
+                "SMPLX_NEUTRAL_body24" if schema == ACTORSHQ_SMPLX
+                else "SMPL_NEUTRAL_lbs_weights"
+            ),
             "point_cloud_adapter": (
                 "poisson_surface_then_robust_transfer_then_surface_projection"
             ),
@@ -300,6 +361,12 @@ def run_human_lbs(
         "metrics": error.metrics(),
         "artifacts": artifacts,
     }
+    if native is not None:
+        metadata["protocol"].update(
+            source_weights="SMPLX_NEUTRAL_registered_body24",
+            pivot_training_frames=int(native["pivot_training_frames"]),
+            pivot_source=str(native["pivot_source"]),
+        )
     (output_dir / "metadata.json").write_text(
         json.dumps(metadata, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
@@ -308,11 +375,14 @@ def run_human_lbs(
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description="Drive every human Gaussian with the paper's robust SMPL+LBS baseline.",
+    )
     parser.add_argument("--params", required=True)
     parser.add_argument("--motion", required=True)
     parser.add_argument("--smpl-model", required=True)
     parser.add_argument("--output-dir", required=True)
+    parser.add_argument("--actorshq-smplx-model")
     parser.add_argument("--train-ratio", type=float, default=0.8)
     parser.add_argument("--poisson-depth", type=int, default=9)
     parser.add_argument("--target-triangles", type=int, default=20000)
@@ -327,6 +397,7 @@ def main():
         poisson_depth=args.poisson_depth,
         target_triangles=args.target_triangles,
         seed=args.seed,
+        actorshq_smplx_model=args.actorshq_smplx_model,
     )
     print(json.dumps(result, indent=2, sort_keys=True))
 
