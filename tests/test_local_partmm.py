@@ -153,6 +153,50 @@ def test_reject_legacy_actorshq(tmp_path):
         export("demo", tmp_path / "missing", path, tmp_path / "result")
 
 
+def test_paired_prediction_identity_and_splits(tmp_path):
+    from experiments.multiview_gaussian.partmm_eval import _local_frames
+
+    m = motion()
+    tracks = np.zeros((20, 8, 3), np.float32)
+    np.savez(tmp_path / "pose.npz", **m)
+    np.savez(tmp_path / "params.npz", means3D=tracks)
+    folder = tmp_path / "local"
+    meta = export("demo", tmp_path / "params.npz", tmp_path / "pose.npz", folder)
+    primary = dict(meta, algorithm="paper_spec_partmm")
+    assert _local_frames(folder, "demo", primary, tracks.shape).shape == (4, 8, 3)
+    for field, value in [
+        ("training_frames", 12),
+        ("case", "other"),
+        ("pose_schema", "wrong"),
+    ]:
+        with pytest.raises(ValueError):
+            _local_frames(folder, "demo", dict(primary, **{field: value}), tracks.shape)
+    np.save(folder / "point_indices.npy", np.arange(8)[::-1])
+    with pytest.raises(ValueError):
+        _local_frames(folder, "demo", primary, tracks.shape)
+
+
+def test_paired_exposure_is_applied_after_mean_with_shared_attributes():
+    import torch
+    from experiments.multiview_gaussian.partmm_render import render_pair
+
+    calls = []
+
+    def raster(xyz, *attrs):
+        calls.append((xyz, attrs))
+        return torch.ones((3, 4, 5)) * float(xyz[0, 0]) ** 2
+
+    a = np.zeros((2, 3), "f")
+    b = np.ones_like(a)
+    args = (object(), object(), object(), object(), object())
+    im = render_pair(
+        raster, a, b, *args, np.log([[1.6, 1.0, 0.9]]), np.array([[0.1, 0.0, -0.2]]), 0
+    )
+    assert len(calls) == 2 and calls[0][0] is a and calls[1][0] is b
+    assert calls[0][1] == calls[1][1] == args
+    torch.testing.assert_close(im[:, 0, 0], torch.tensor([0.9, 0.5, 0.25]))
+    with pytest.raises(ValueError):
+        render_pair(raster, a, b[:1], *args)
 
 
 def test_articulation_two_controls_and_exact_retrieval():

@@ -46,6 +46,7 @@ evaluation = [
   "lpips>=0.1.4",
 ]
 research = [
+  "scikit-learn>=1.1,<2",
   "torch>=2.0,<2.6",
   "torchvision>=0.15,<0.21",
   "smplx>=0.1.28,<0.2",
@@ -110,14 +111,13 @@ namespaces = false
 partmm = ["README.md", "examples/*.png", "examples/*.gif"]
 skelebone = ["README.md", "examples/*.png", "examples/*.gif"]
 "skelebone.animation_tool" = ["web/*.html", "web/*.js", "web/*.css"]
-# Explicit per-tree allowlist: local run outputs (experiments/runs) and
-# diagnostics artifacts must never match a packaging pattern.
 experiments = [
   "README.md",
   "catalog.yaml",
   "mesh/*.yaml",
   "monocular_gaussian/*.yaml",
   "multiview_gaussian/*.yaml",
+  "multiview_gaussian/donor_projection.cpp",
   "multiview_gaussian/methods/*.yaml",
   "reproductions/*.yaml",
   "reproductions/results/*.json",

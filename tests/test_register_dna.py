@@ -130,3 +130,22 @@ def test_surface_and_lbs_share_registered_centers(monkeypatch):
     np.testing.assert_allclose(full[1, -1], [.8, 0, 0] + tr[1], atol=1.e-6)
     result = _deform_cloth_with_lbs(v[0] - tr[0], w, transforms) + tr[:, None]
     np.testing.assert_allclose(result, full, atol=1.e-6)
+
+
+def test_mixed_pose_exports_rejected(tmp_path):
+    import json
+    import pytest
+    from experiments.multiview_gaussian.partmm_eval import _local_frames
+    a = dict(case="dna_example", algorithm="paper_spec_partmm", training_frames=8,
+             frames=10, test_frame_ids=[8, 9], dataset="dna_rendering", pose_schema="")
+    b = dict(a, algorithm="partmm_local_tracks", max_training_frame=7,
+             pivot_training_frames=8, motion_sha256="native")
+    (tmp_path / "metadata.json").write_text(json.dumps(b))
+    np.save(tmp_path / "point_indices.npy", np.arange(5))
+    np.save(tmp_path / "frame_ids.npy", [8, 9])
+    np.save(tmp_path / "test_warped_sequence.npy", np.zeros((2, 5, 3), "f"))
+    for wrong in (a, dict(a, pivot_training_frames=8, motion_sha256="another")):
+        with pytest.raises(ValueError, match="identical motion"):
+            _local_frames(tmp_path, "dna_example", wrong, (10, 5, 3))
+    right = dict(a, pivot_training_frames=8, motion_sha256="native")
+    assert _local_frames(tmp_path, "dna_example", right, (10, 5, 3)).shape == (2, 5, 3)
