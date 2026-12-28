@@ -39,14 +39,14 @@ methods:
       - &collect_render
         id: collect
         type: collect_json
-        source: "{config_dir}/results/human_novel_pose.json"
+        source: "{config_dir}/results/archive/human_novel_pose.json"
         selectors:
           psnr: "per_sequence.{case.id}.methods.{method.id}.psnr"
           ssim: "per_sequence.{case.id}.methods.{method.id}.ssim"
           lpips: "per_sequence.{case.id}.methods.{method.id}.lpips"
           fg_psnr: "per_sequence.{case.id}.methods.{method.id}.fg_psnr"
         output: "{run_dir}/image_metrics.json"
-        inputs: ["{config_dir}/results/human_novel_pose.json"]
+        inputs: ["{config_dir}/results/archive/human_novel_pose.json"]
         outputs: ["{run_dir}/image_metrics.json"]
   - id: smpl_lbs
     label: SMPL + Robust LBS

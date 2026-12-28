@@ -68,7 +68,7 @@ reproductions:
     status: code_and_result_backed
     config: human_novel_pose.yaml
     recompute_config: dressrecon_bob_recompute.yaml
-    result: results/human_novel_pose.json
+    result: results/archive/human_novel_pose.json
     source_revision: 91b3b79
     evaluation_revision: 7dbbd4d
     result_coverage:
@@ -82,7 +82,7 @@ reproductions:
     paper: Robust Skin Weights Transfer
     status: result_backed
     config: human_novel_pose.yaml
-    result: results/human_novel_pose.json
+    result: results/archive/human_novel_pose.json
     source_revision: a60263c
   - id: cross_method_skeletonization
     paper: Dynamic reconstruction compatibility study

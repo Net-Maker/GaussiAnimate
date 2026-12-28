@@ -117,10 +117,12 @@ experiments = [
   "mesh/*.yaml",
   "monocular_gaussian/*.yaml",
   "multiview_gaussian/*.yaml",
+  "multiview_gaussian/*.md",
   "multiview_gaussian/donor_projection.cpp",
   "multiview_gaussian/methods/*.yaml",
   "reproductions/*.yaml",
   "reproductions/results/*.json",
+  "reproductions/results/archive/*.json",
   "reproductions/dressrecon_bob/LICENSE",
 ]
 "experiments.backends" = ["**/LICENSE*", "**/NOTICE*", "**/THIRD_PARTY_NOTICES.md", "**/requirements*.txt"]

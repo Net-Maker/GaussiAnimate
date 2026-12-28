@@ -559,7 +559,7 @@ def main() -> None:
         args.lbs_dna,
         args.lbs_actorshq,
         args.ssdr_diagnostic,
-        output_dir / "human_novel_pose.json",
+        output_dir / "archive" / "human_novel_pose.json",
     )
     sync_cross_method(
         args.cross_method,

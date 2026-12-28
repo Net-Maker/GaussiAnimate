@@ -106,6 +106,9 @@ The six-scene protocol is in [skelebone.yaml](monocular_gaussian/skelebone.yaml)
 
 ## Table 3: Human Novel-Pose Rendering
 
+PartMM results and fixes for [ActorsHQ](multiview_gaussian/actorshq.md)
+and [DNA-Rendering](multiview_gaussian/dna_rendering.md).
+
 ```bash
 export GA_MULTIVIEW_RELEASE_ROOT=/path/to/release
 export GA_EXPERIMENT_RUNS_ROOT="$GA_MULTIVIEW_RELEASE_ROOT/runs"
